@@ -1,0 +1,1376 @@
+#!/usr/bin/env python3
+import argparse
+import curses
+import json
+import os
+import pty
+import re
+import secrets
+import select
+import shutil
+import string
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+AP_IFACE = 'ap0'
+CON_NAME = 'wifi-hotspot-ap0'
+CONFIG_DIR = Path.home() / '.config' / 'wifi-hotspot'
+CONFIG_FILE = CONFIG_DIR / 'config.json'
+USER_LOCALES_DIR = CONFIG_DIR / 'locales'
+APP_LOCALES_DIR = Path(__file__).resolve().parent / 'locales'
+DEFAULT_SSID = 'Linux-Hotspot'
+DEFAULT_LANG = 'en'
+FALLBACK_BAND = 'bg'
+FALLBACK_CHANNEL = 6
+
+BUILTIN_EN: dict[str, str] = {
+	'err.ssid_length': 'SSID must be 1 to 32 bytes.',
+	'err.ssid_control': 'SSID cannot contain control characters.',
+	'err.pass_length': 'WPA2 password must be 8 to 63 characters.',
+	'err.pass_ascii': 'Password must contain printable ASCII characters only.',
+	'err.invalid_sta_iface': 'Invalid STA interface name.',
+	'err.invalid_ap_mac': 'Invalid AP MAC address.',
+	'err.missing_deps': 'Missing required tools: {tools}',
+	'err.tty_required': 'TUI mode requires an interactive terminal. Use a subcommand: start, stop, status, qr, config, languages.',
+	'err.unknown_lang': "Language '{lang}' not found. Available: {available}",
+	'err.sudo_failed': 'sudo command failed (exit code {code}).',
+	'err.iptables_failed': 'Failed to add iptables rule to {chain}: {err}',
+	'err.create_ap_failed': 'Failed to create {iface}.',
+	'err.delete_ap_failed': 'Failed to remove {iface}.',
+	'err.no_sta_iface': 'Primary Wi-Fi interface not found.',
+	'err.ap_sta_unsupported': 'Wi-Fi adapter ({phy}) does not support simultaneous AP+STA mode.',
+	'err.setup_ap_failed': 'Failed to prepare {iface}: {err}',
+	'err.access_denied': 'access denied',
+	'err.nm_timeout': 'NetworkManager did not recognize {iface} in time.',
+	'err.profile_failed': 'Failed to create hotspot profile: {err}',
+	'err.activate_failed': 'Failed to activate hotspot: {err}',
+	'err.cleanup_failed': 'Hotspot stopped, but failed to clean up {iface}: {err}',
+	'err.qr_failed': 'Failed to generate QR code from nmcli. Make sure the hotspot is active.',
+	'err.qr_inactive_tui': 'Start the hotspot first to view the QR code.',
+	'err.qr_inactive_cli': 'Hotspot is not active. Start it first with: wifi-hotspot start',
+	'sudo.prepare': 'sudo access is required to prepare {iface} and forwarding rules...',
+	'sudo.cleanup': 'sudo access is required to remove {iface} and clean up forwarding rules...',
+	'msg.hotspot_started': 'Hotspot "{ssid}" is active on {iface} ({band}, Ch {channel}).',
+	'msg.hotspot_stopped': 'Hotspot stopped, virtual interface and forwarding rules cleaned up.',
+	'tui.title': 'WIFI HOTSPOT',
+	'tui.subtitle': 'AP + STA Simultaneous (iw + NetworkManager)',
+	'tui.badge_on': ' ACTIVE ',
+	'tui.badge_off': ' INACTIVE ',
+	'tui.too_small': 'Terminal too small (minimum 54x18).',
+	'tui.too_small_hint': 'Resize the window or press [q] to quit.',
+	'tui.panel_sta': 'Primary Wi-Fi (STA)',
+	'tui.panel_ap': 'Hotspot ({iface})',
+	'tui.panel_clients': 'Connected Devices',
+	'tui.label_iface': 'Interface',
+	'tui.label_status': 'Status',
+	'tui.label_channel': 'Channel',
+	'tui.label_support': 'Support',
+	'tui.label_ssid': 'SSID',
+	'tui.label_password': 'Password',
+	'tui.label_gateway': 'Gateway',
+	'tui.label_devices': 'Devices',
+	'tui.sta_connected': 'Connected',
+	'tui.sta_disconnected': 'Disconnected',
+	'tui.support_yes': 'Yes (AP + STA)',
+	'tui.support_no': 'Not supported',
+	'tui.support_unknown': 'Unknown',
+	'tui.ap_active': 'ACTIVE',
+	'tui.ap_inactive': 'INACTIVE',
+	'tui.channel_auto': 'Auto-sync with primary Wi-Fi ({band}, Ch {channel})',
+	'tui.clients_inactive': 'Hotspot is not active.',
+	'tui.clients_empty': 'No devices connected yet.',
+	'tui.col_mac': 'MAC',
+	'tui.col_ip': 'IP',
+	'tui.col_host': 'Hostname',
+	'tui.col_signal': 'Signal',
+	'tui.col_traffic': 'RX/TX',
+	'tui.info_prefix': 'Info',
+	'tui.ready': 'Ready. Press [Enter] or [s] to start the hotspot.',
+	'tui.refreshed': 'Status refreshed.',
+	'tui.starting': 'Starting hotspot...',
+	'tui.stopping': 'Stopping hotspot...',
+	'tui.restart_hint': 'Restart hotspot [s] to apply changes.',
+	'tui.qr_closed': 'QR code closed.',
+	'tui.key_start': 'Start',
+	'tui.key_stop': 'Stop',
+	'tui.key_qr': 'QR Code',
+	'tui.key_edit': 'Edit',
+	'tui.key_show_pass': 'Show Pass',
+	'tui.key_hide_pass': 'Hide Pass',
+	'tui.key_refresh': 'Refresh',
+	'tui.key_quit': 'Quit',
+	'modal.edit_title': 'Edit Hotspot Configuration',
+	'modal.edit_ssid_label': 'SSID (1-32 bytes):',
+	'modal.edit_pass_label': 'WPA2 Password (8-63 characters):',
+	'modal.edit_hint': 'Tab/Arrows: switch field  |  Enter: save  |  Esc: cancel',
+	'modal.edit_gen_hint': 'Ctrl+G: generate random password',
+	'modal.edit_cancelled': 'Configuration edit cancelled.',
+	'modal.edit_saved': 'Configuration saved (SSID: {ssid}).',
+	'modal.qr_title': 'Wi-Fi QR Code',
+	'modal.qr_too_small': 'Terminal too small for QR code (need {w}x{h}).',
+	'modal.qr_too_small_hint': 'Resize the window or press any key to return.',
+	'modal.qr_hint': 'Scan with your phone camera  |  Press any key to close',
+	'cli.description': 'TUI & CLI for simultaneous Linux Wi-Fi Hotspot (AP + STA) using iw + NetworkManager.',
+	'cli.opt_lang': 'Display language code (e.g. en)',
+	'cli.cmd_start': 'Start the hotspot',
+	'cli.cmd_stop': 'Stop the hotspot',
+	'cli.cmd_status': 'Show Wi-Fi and hotspot status',
+	'cli.cmd_qr': 'Display Wi-Fi QR code for the active hotspot',
+	'cli.cmd_config': 'Configure hotspot SSID, password, or language',
+	'cli.cmd_languages': 'List available UI languages',
+	'cli.opt_ssid': 'Hotspot SSID name',
+	'cli.opt_password': 'WPA2 password (8-63 characters)',
+	'cli.opt_cfg_lang': 'Default UI language code',
+	'cli.status_sta': 'Primary Wi-Fi : {iface} | {state} | SSID: {ssid} | {band} Ch {channel}',
+	'cli.status_ap': 'Hotspot       : {iface} | {state} | SSID: {ssid} | IP: {ip}',
+	'cli.status_clients': 'Devices       : {count} connected',
+	'cli.config_saved': 'Configuration saved to {path} (SSID: {ssid}, lang: {lang}).',
+	'cli.languages_header': 'Available languages (active: {active}):',
+}
+
+_ACTIVE_LANG = DEFAULT_LANG
+_ACTIVE_STRINGS: dict[str, str] = dict(BUILTIN_EN)
+
+
+def normalize_lang_code(raw: str) -> str:
+	code = raw.strip().lower().replace('-', '_')
+	if '.' in code:
+		code = code.split('.', 1)[0]
+	if '@' in code:
+		code = code.split('@', 1)[0]
+	return code
+
+
+def discover_locales() -> dict[str, tuple[str, Path | None]]:
+	locales: dict[str, tuple[str, Path | None]] = {DEFAULT_LANG: ('English', None)}
+	for base_dir in (APP_LOCALES_DIR, USER_LOCALES_DIR):
+		if not base_dir.is_dir():
+			continue
+		for path in sorted(base_dir.glob('*.json')):
+			code = normalize_lang_code(path.stem)
+			if not code or not re.match(r'^[a-z0-9_]{2,16}$', code):
+				continue
+			name = code
+			try:
+				data = json.loads(path.read_text(encoding='utf-8'))
+				if isinstance(data, dict):
+					meta = data.get('_meta')
+					if isinstance(meta, dict) and isinstance(meta.get('name'), str) and meta['name'].strip():
+						name = meta['name'].strip()
+					locales[code] = (name, path)
+			except (OSError, json.JSONDecodeError):
+				continue
+	return locales
+
+
+def load_locale_strings(code: str, locales: dict[str, tuple[str, Path | None]]) -> dict[str, str]:
+	strings = dict(BUILTIN_EN)
+	entry = locales.get(code)
+	if entry and entry[1] is not None:
+		try:
+			data = json.loads(entry[1].read_text(encoding='utf-8'))
+			if isinstance(data, dict):
+				for k, v in data.items():
+					if k != '_meta' and isinstance(v, str):
+						strings[k] = v
+		except (OSError, json.JSONDecodeError):
+			pass
+	return strings
+
+
+def set_language(requested: str | None) -> tuple[bool, str]:
+	global _ACTIVE_LANG, _ACTIVE_STRINGS
+	locales = discover_locales()
+
+	candidates: list[str] = []
+	if requested:
+		norm = normalize_lang_code(requested)
+		if norm in locales:
+			_ACTIVE_LANG = norm
+			_ACTIVE_STRINGS = load_locale_strings(norm, locales)
+			return True, ''
+		base = norm.split('_', 1)[0]
+		if base in locales:
+			_ACTIVE_LANG = base
+			_ACTIVE_STRINGS = load_locale_strings(base, locales)
+			return True, ''
+		avail = ', '.join(sorted(locales.keys()))
+		return False, t('err.unknown_lang', lang=requested, available=avail)
+
+	env_lang = os.environ.get('WIFI_HOTSPOT_LANG', '').strip()
+	if env_lang:
+		candidates.append(normalize_lang_code(env_lang))
+
+	if CONFIG_FILE.exists():
+		try:
+			data = json.loads(CONFIG_FILE.read_text(encoding='utf-8'))
+			cfg_lang = str(data.get('lang', '')).strip()
+			if cfg_lang:
+				candidates.append(normalize_lang_code(cfg_lang))
+		except (OSError, json.JSONDecodeError):
+			pass
+
+	for env_var in ('LC_ALL', 'LC_MESSAGES', 'LANG'):
+		val = os.environ.get(env_var, '').strip()
+		if val and val.upper() not in ('C', 'POSIX'):
+			norm = normalize_lang_code(val)
+			candidates.append(norm)
+			if '_' in norm:
+				candidates.append(norm.split('_', 1)[0])
+			break
+
+	chosen = DEFAULT_LANG
+	for cand in candidates:
+		if cand in locales:
+			chosen = cand
+			break
+
+	_ACTIVE_LANG = chosen
+	_ACTIVE_STRINGS = load_locale_strings(chosen, locales)
+	return True, ''
+
+
+def t(key: str, **kwargs: object) -> str:
+	template = _ACTIVE_STRINGS.get(key, BUILTIN_EN.get(key, key))
+	if not kwargs:
+		return template
+	try:
+		return template.format(**kwargs)
+	except (KeyError, ValueError):
+		return template
+
+
+@dataclass
+class StaInfo:
+	iface: str = ''
+	phy: str = 'phy0'
+	connected: bool = False
+	ssid: str = ''
+	channel: int | None = None
+	freq_mhz: int | None = None
+	band: str = ''
+	mac: str = ''
+	ap_sta_supported: bool | None = None
+
+
+@dataclass
+class ClientInfo:
+	mac: str
+	ip: str = '-'
+	hostname: str = '-'
+	signal: str = '-'
+	rx_bytes: int = 0
+	tx_bytes: int = 0
+
+
+@dataclass
+class ApInfo:
+	iface_exists: bool = False
+	active: bool = False
+	ssid: str = ''
+	channel: int | None = None
+	freq_mhz: int | None = None
+	ip: str = ''
+	mac: str = ''
+	clients: list[ClientInfo] = field(default_factory=list)
+
+
+def run_cmd(cmd: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+	return subprocess.run(
+		cmd,
+		capture_output=True,
+		text=True,
+		timeout=timeout,
+		check=False,
+	)
+
+
+def generate_password(length: int = 12) -> str:
+	alphabet = string.ascii_letters + string.digits
+	return ''.join(secrets.choice(alphabet) for _ in range(length))
+
+
+def validate_ssid(ssid: str) -> str | None:
+	raw = ssid.encode('utf-8')
+	if not raw or len(raw) > 32:
+		return t('err.ssid_length')
+	if any(ord(c) < 32 or ord(c) == 127 for c in ssid):
+		return t('err.ssid_control')
+	return None
+
+
+def validate_password(password: str) -> str | None:
+	if len(password) < 8 or len(password) > 63:
+		return t('err.pass_length')
+	if any(ord(c) < 32 or ord(c) > 126 for c in password):
+		return t('err.pass_ascii')
+	return None
+
+
+def load_config() -> dict[str, str]:
+	if CONFIG_FILE.exists():
+		try:
+			data = json.loads(CONFIG_FILE.read_text(encoding='utf-8'))
+			ssid = str(data.get('ssid', '')).strip()
+			password = str(data.get('password', ''))
+			lang = normalize_lang_code(str(data.get('lang', DEFAULT_LANG))) or DEFAULT_LANG
+			if not validate_ssid(ssid) and not validate_password(password):
+				return {'ssid': ssid, 'password': password, 'lang': lang}
+		except (OSError, json.JSONDecodeError):
+			pass
+
+	cfg = {'ssid': DEFAULT_SSID, 'password': generate_password(), 'lang': DEFAULT_LANG}
+	save_config(cfg)
+	return cfg
+
+
+def save_config(cfg: dict[str, str]) -> None:
+	CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+	os.chmod(CONFIG_DIR, 0o700)
+	tmp_path = CONFIG_FILE.with_suffix('.tmp')
+	fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+	with os.fdopen(fd, 'w', encoding='utf-8') as f:
+		json.dump(cfg, f, indent=2)
+		f.write('\n')
+	os.replace(tmp_path, CONFIG_FILE)
+
+
+def parse_iw_dev() -> list[dict[str, str]]:
+	res = run_cmd(['iw', 'dev'])
+	if res.returncode != 0:
+		return []
+
+	interfaces: list[dict[str, str]] = []
+	current_phy = 'phy0'
+	current: dict[str, str] | None = None
+
+	for line in res.stdout.splitlines():
+		phy_match = re.match(r'^phy#(\d+)', line)
+		if phy_match:
+			current_phy = f'phy{phy_match.group(1)}'
+			current = None
+			continue
+
+		if_match = re.match(r'^\s+Interface\s+(\S+)', line)
+		if if_match:
+			current = {'iface': if_match.group(1), 'phy': current_phy}
+			interfaces.append(current)
+			continue
+
+		if current is None:
+			continue
+
+		stripped = line.strip()
+		if stripped.startswith('addr '):
+			current['mac'] = stripped.split()[1]
+		elif stripped.startswith('ssid '):
+			current['ssid'] = stripped[5:].strip()
+		elif stripped.startswith('type '):
+			current['type'] = stripped.split()[1]
+		elif stripped.startswith('channel '):
+			ch_match = re.match(r'channel\s+(\d+)\s+\((\d+)\s+MHz\)', stripped)
+			if ch_match:
+				current['channel'] = ch_match.group(1)
+				current['freq'] = ch_match.group(2)
+
+	return interfaces
+
+
+def check_ap_sta_support(phy: str) -> bool | None:
+	res = run_cmd(['iw', 'phy', phy, 'info'])
+	if res.returncode != 0:
+		return None
+
+	in_combos = False
+	combo_lines: list[str] = []
+	for line in res.stdout.splitlines():
+		if 'valid interface combinations:' in line:
+			in_combos = True
+			continue
+		if in_combos:
+			if line.startswith('\t\t') or line.startswith('        '):
+				combo_lines.append(line.strip())
+			else:
+				break
+
+	joined = ' '.join(combo_lines)
+	blocks = joined.split('*')
+	for block in blocks:
+		if 'managed' in block and re.search(r'#\{\s*[^}]*\bAP\b', block):
+			return True
+	return False if combo_lines else None
+
+
+def get_sta_info() -> StaInfo:
+	info = StaInfo()
+	ifaces = parse_iw_dev()
+
+	managed = [i for i in ifaces if i.get('iface') != AP_IFACE and i.get('type') == 'managed']
+	if not managed:
+		managed = [i for i in ifaces if i.get('iface') != AP_IFACE]
+	if not managed:
+		return info
+
+	chosen = next((i for i in managed if i.get('ssid')), managed[0])
+	info.iface = chosen.get('iface', '')
+	info.phy = chosen.get('phy', 'phy0')
+	info.mac = chosen.get('mac', '')
+	info.ssid = chosen.get('ssid', '')
+	info.connected = bool(info.ssid and chosen.get('channel'))
+
+	if 'channel' in chosen:
+		info.channel = int(chosen['channel'])
+	if 'freq' in chosen:
+		info.freq_mhz = int(chosen['freq'])
+		info.band = 'a' if info.freq_mhz >= 4900 else 'bg'
+	elif info.channel is not None:
+		info.band = 'a' if info.channel > 14 else 'bg'
+
+	info.ap_sta_supported = check_ap_sta_support(info.phy)
+	return info
+
+
+def read_neighbors_and_leases() -> tuple[dict[str, str], dict[str, str]]:
+	mac_to_ip: dict[str, str] = {}
+	mac_to_host: dict[str, str] = {}
+
+	neigh = run_cmd(['ip', 'neigh', 'show', 'dev', AP_IFACE])
+	if neigh.returncode == 0:
+		for line in neigh.stdout.splitlines():
+			parts = line.split()
+			if 'lladdr' in parts:
+				idx = parts.index('lladdr')
+				if idx + 1 < len(parts):
+					ip_addr = parts[0]
+					mac = parts[idx + 1].lower()
+					if ':' not in ip_addr:
+						mac_to_ip[mac] = ip_addr
+
+	lease_paths = [
+		Path(f'/var/lib/NetworkManager/dnsmasq-{AP_IFACE}.leases'),
+		Path('/var/lib/misc/dnsmasq.leases'),
+	]
+	for lease_path in lease_paths:
+		if not lease_path.exists():
+			continue
+		try:
+			for line in lease_path.read_text(encoding='utf-8').splitlines():
+				parts = line.split()
+				if len(parts) >= 4:
+					mac = parts[1].lower()
+					ip_addr = parts[2]
+					host = parts[3]
+					mac_to_ip[mac] = ip_addr
+					if host != '*':
+						mac_to_host[mac] = host
+		except OSError:
+			pass
+
+	return mac_to_ip, mac_to_host
+
+
+def get_ap_info() -> ApInfo:
+	info = ApInfo()
+	info.iface_exists = Path(f'/sys/class/net/{AP_IFACE}').exists()
+	if not info.iface_exists:
+		return info
+
+	ifaces = parse_iw_dev()
+	ap_dev = next((i for i in ifaces if i.get('iface') == AP_IFACE), None)
+	if ap_dev:
+		info.mac = ap_dev.get('mac', '')
+		info.ssid = ap_dev.get('ssid', '')
+		if 'channel' in ap_dev:
+			info.channel = int(ap_dev['channel'])
+		if 'freq' in ap_dev:
+			info.freq_mhz = int(ap_dev['freq'])
+
+	nm = run_cmd(['nmcli', '-t', '-f', 'DEVICE,STATE,CONNECTION', 'dev'])
+	if nm.returncode == 0:
+		for line in nm.stdout.splitlines():
+			parts = line.split(':')
+			if len(parts) >= 3 and parts[0] == AP_IFACE:
+				info.active = parts[1] == 'connected'
+				break
+
+	ip_res = run_cmd(['ip', '-4', '-o', 'addr', 'show', 'dev', AP_IFACE])
+	if ip_res.returncode == 0:
+		m = re.search(r'inet\s+(\d+\.\d+\.\d+\.\d+/\d+)', ip_res.stdout)
+		if m:
+			info.ip = m.group(1)
+
+	if info.active:
+		mac_to_ip, mac_to_host = read_neighbors_and_leases()
+		st = run_cmd(['iw', 'dev', AP_IFACE, 'station', 'dump'])
+		if st.returncode == 0:
+			cur: ClientInfo | None = None
+			for line in st.stdout.splitlines():
+				m = re.match(r'^Station\s+([0-9a-fA-F:]{17})', line)
+				if m:
+					mac = m.group(1).lower()
+					cur = ClientInfo(
+						mac=mac,
+						ip=mac_to_ip.get(mac, '-'),
+						hostname=mac_to_host.get(mac, '-'),
+					)
+					info.clients.append(cur)
+					continue
+				if cur is None:
+					continue
+				stripped = line.strip()
+				if stripped.startswith('signal:'):
+					cur.signal = stripped.split(':', 1)[1].strip()
+				elif stripped.startswith('rx bytes:'):
+					try:
+						cur.rx_bytes = int(stripped.split(':', 1)[1].strip())
+					except ValueError:
+						pass
+				elif stripped.startswith('tx bytes:'):
+					try:
+						cur.tx_bytes = int(stripped.split(':', 1)[1].strip())
+					except ValueError:
+						pass
+
+	return info
+
+
+def derive_ap_mac(phy: str, sta_mac: str) -> str:
+	base_mac = sta_mac
+	phy_mac_file = Path(f'/sys/class/ieee80211/{phy}/macaddress')
+	if phy_mac_file.exists():
+		try:
+			txt = phy_mac_file.read_text(encoding='utf-8').strip()
+			if re.match(r'^[0-9a-fA-F:]{17}$', txt):
+				base_mac = txt
+		except OSError:
+			pass
+
+	if not re.match(r'^[0-9a-fA-F:]{17}$', base_mac):
+		base_mac = '02:00:00:00:00:01'
+
+	octets = [int(x, 16) for x in base_mac.split(':')]
+	octets[0] = (octets[0] | 0x02) & 0xFE
+	octets[5] = (octets[5] + 1) & 0xFF
+	candidate = ':'.join(f'{b:02x}' for b in octets)
+	if candidate.lower() == sta_mac.lower():
+		octets[5] = (octets[5] + 1) & 0xFF
+		candidate = ':'.join(f'{b:02x}' for b in octets)
+	return candidate
+
+
+def run_privileged(
+	cmd: list[str],
+	reason: str,
+	suspend_curses: bool = False,
+) -> tuple[bool, str]:
+	if os.geteuid() == 0:
+		res = run_cmd(cmd)
+		return res.returncode == 0, (res.stderr or res.stdout).strip()
+
+	sudo_check = run_cmd(['sudo', '-n', 'true'])
+	if sudo_check.returncode == 0:
+		res = run_cmd(['sudo', '-n', *cmd])
+		return res.returncode == 0, (res.stderr or res.stdout).strip()
+
+	if suspend_curses:
+		curses.def_prog_mode()
+		curses.endwin()
+		print(f'\n[wifi-hotspot] {reason}')
+		sys.stdout.flush()
+
+	try:
+		res = subprocess.run(['sudo', *cmd], check=False)
+		ok = res.returncode == 0
+		err = '' if ok else t('err.sudo_failed', code=res.returncode)
+	finally:
+		if suspend_curses:
+			curses.reset_prog_mode()
+
+	return ok, err
+
+
+def wait_for_nm_device(iface: str, timeout_s: float = 6.0) -> bool:
+	deadline = time.monotonic() + timeout_s
+	while time.monotonic() < deadline:
+		res = run_cmd(['nmcli', '-t', '-f', 'DEVICE,STATE', 'dev'])
+		if res.returncode == 0:
+			for line in res.stdout.splitlines():
+				parts = line.split(':')
+				if len(parts) >= 2 and parts[0] == iface:
+					state = parts[1]
+					if state == 'unmanaged':
+						run_cmd(['nmcli', 'device', 'set', iface, 'managed', 'yes'])
+					elif state in ('disconnected', 'connected'):
+						return True
+		time.sleep(0.25)
+	return False
+
+
+def find_iptables() -> str | None:
+	return shutil.which('iptables') or (
+		'/usr/sbin/iptables' if Path('/usr/sbin/iptables').exists() else None
+	)
+
+
+def apply_forward_rules(add: bool) -> tuple[bool, str]:
+	ipt = find_iptables()
+	if not ipt:
+		return True, ''
+
+	rules = [
+		['-i', AP_IFACE, '-j', 'ACCEPT'],
+		['-o', AP_IFACE, '-m', 'conntrack', '--ctstate', 'RELATED,ESTABLISHED', '-j', 'ACCEPT'],
+	]
+
+	if add:
+		target_chain: str | None = None
+		if run_cmd([ipt, '-L', 'DOCKER-USER', '-n']).returncode == 0:
+			target_chain = 'DOCKER-USER'
+		else:
+			fwd = run_cmd([ipt, '-S', 'FORWARD'])
+			if fwd.returncode == 0 and any(line.strip() == '-P FORWARD DROP' for line in fwd.stdout.splitlines()):
+				target_chain = 'FORWARD'
+
+		if not target_chain:
+			return True, ''
+
+		for pos, rule in enumerate(rules, start=1):
+			if run_cmd([ipt, '-C', target_chain, *rule]).returncode != 0:
+				res = run_cmd([ipt, '-I', target_chain, str(pos), *rule])
+				if res.returncode != 0:
+					err = (res.stderr or res.stdout).strip()
+					return False, t('err.iptables_failed', chain=target_chain, err=err)
+		return True, ''
+
+	for chain in ('DOCKER-USER', 'FORWARD'):
+		if run_cmd([ipt, '-L', chain, '-n']).returncode != 0:
+			continue
+		for rule in rules:
+			for _ in range(5):
+				if run_cmd([ipt, '-C', chain, *rule]).returncode != 0:
+					break
+				run_cmd([ipt, '-D', chain, *rule])
+	return True, ''
+
+
+def priv_start(sta_iface: str, ap_mac: str) -> int:
+	if not re.match(r'^[a-zA-Z0-9._-]{1,15}$', sta_iface):
+		print(t('err.invalid_sta_iface'), file=sys.stderr)
+		return 1
+	if not re.match(r'^[0-9a-fA-F:]{17}$', ap_mac):
+		print(t('err.invalid_ap_mac'), file=sys.stderr)
+		return 1
+
+	if not Path(f'/sys/class/net/{AP_IFACE}').exists():
+		res = run_cmd(['iw', 'dev', sta_iface, 'interface', 'add', AP_IFACE, 'type', '__ap', 'addr', ap_mac])
+		if res.returncode != 0:
+			print((res.stderr or res.stdout).strip() or t('err.create_ap_failed', iface=AP_IFACE), file=sys.stderr)
+			return 1
+
+	ok, err = apply_forward_rules(add=True)
+	if not ok:
+		print(err, file=sys.stderr)
+		return 1
+	return 0
+
+
+def priv_stop() -> int:
+	apply_forward_rules(add=False)
+	if Path(f'/sys/class/net/{AP_IFACE}').exists():
+		res = run_cmd(['iw', 'dev', AP_IFACE, 'del'])
+		if res.returncode != 0:
+			print((res.stderr or res.stdout).strip() or t('err.delete_ap_failed', iface=AP_IFACE), file=sys.stderr)
+			return 1
+	return 0
+
+
+def start_hotspot(cfg: dict[str, str], suspend_curses: bool = False) -> tuple[bool, str]:
+	ssid_err = validate_ssid(cfg['ssid'])
+	if ssid_err:
+		return False, ssid_err
+	pass_err = validate_password(cfg['password'])
+	if pass_err:
+		return False, pass_err
+
+	sta = get_sta_info()
+	if not sta.iface:
+		return False, t('err.no_sta_iface')
+	if sta.ap_sta_supported is False:
+		return False, t('err.ap_sta_unsupported', phy=sta.phy)
+
+	band = sta.band if sta.connected and sta.band else FALLBACK_BAND
+	channel = sta.channel if sta.connected and sta.channel else FALLBACK_CHANNEL
+
+	script_path = str(Path(__file__).resolve())
+	ap_mac = derive_ap_mac(sta.phy, sta.mac)
+	existed_before = Path(f'/sys/class/net/{AP_IFACE}').exists()
+
+	ok, err = run_privileged(
+		[sys.executable, script_path, '_priv-start', sta.iface, ap_mac],
+		t('sudo.prepare', iface=AP_IFACE),
+		suspend_curses=suspend_curses,
+	)
+	if not ok:
+		return False, t('err.setup_ap_failed', iface=AP_IFACE, err=err or t('err.access_denied'))
+
+	if not wait_for_nm_device(AP_IFACE):
+		if not existed_before:
+			run_privileged([sys.executable, script_path, '_priv-stop'], '', suspend_curses=suspend_curses)
+		return False, t('err.nm_timeout', iface=AP_IFACE)
+
+	run_cmd(['nmcli', 'con', 'delete', CON_NAME])
+
+	add_cmd = [
+		'nmcli', 'con', 'add',
+		'type', 'wifi',
+		'ifname', AP_IFACE,
+		'con-name', CON_NAME,
+		'autoconnect', 'no',
+		'ssid', cfg['ssid'],
+		'--',
+		'802-11-wireless.mode', 'ap',
+		'802-11-wireless.band', band,
+		'802-11-wireless.channel', str(channel),
+		'802-11-wireless.cloned-mac-address', 'preserve',
+		'ipv4.method', 'shared',
+		'ipv6.method', 'disabled',
+		'wifi-sec.key-mgmt', 'wpa-psk',
+		'wifi-sec.proto', 'rsn',
+		'wifi-sec.pairwise', 'ccmp',
+		'wifi-sec.group', 'ccmp',
+		'wifi-sec.psk', cfg['password'],
+	]
+	add_res = run_cmd(add_cmd)
+	if add_res.returncode != 0:
+		if not existed_before:
+			run_privileged([sys.executable, script_path, '_priv-stop'], '', suspend_curses=suspend_curses)
+		err = (add_res.stderr or add_res.stdout).strip()
+		return False, t('err.profile_failed', err=err)
+
+	up_res = run_cmd(['nmcli', 'con', 'up', CON_NAME], timeout=25)
+	if up_res.returncode != 0:
+		run_cmd(['nmcli', 'con', 'delete', CON_NAME])
+		if not existed_before:
+			run_privileged([sys.executable, script_path, '_priv-stop'], '', suspend_curses=suspend_curses)
+		err = (up_res.stderr or up_res.stdout).strip()
+		return False, t('err.activate_failed', err=err)
+
+	band_label = '5 GHz' if band == 'a' else '2.4 GHz'
+	return True, t('msg.hotspot_started', ssid=cfg['ssid'], iface=AP_IFACE, band=band_label, channel=channel)
+
+
+def stop_hotspot(suspend_curses: bool = False) -> tuple[bool, str]:
+	run_cmd(['nmcli', 'con', 'down', CON_NAME])
+	run_cmd(['nmcli', 'con', 'delete', CON_NAME])
+
+	script_path = str(Path(__file__).resolve())
+	ok, err = run_privileged(
+		[sys.executable, script_path, '_priv-stop'],
+		t('sudo.cleanup', iface=AP_IFACE),
+		suspend_curses=suspend_curses,
+	)
+	if not ok:
+		return False, t('err.cleanup_failed', iface=AP_IFACE, err=err)
+
+	return True, t('msg.hotspot_stopped')
+
+
+def fmt_bytes(n: int) -> str:
+	units = ['B', 'KB', 'MB', 'GB']
+	val = float(n)
+	for unit in units:
+		if val < 1024 or unit == units[-1]:
+			return f'{val:.1f} {unit}' if unit != 'B' else f'{int(val)} B'
+		val /= 1024
+	return f'{n} B'
+
+
+def safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
+	h, w = win.getmaxyx()
+	if y < 0 or y >= h or x >= w:
+		return
+	max_len = w - x - 1
+	if max_len <= 0:
+		return
+	try:
+		win.addstr(y, x, text[:max_len], attr)
+	except curses.error:
+		pass
+
+
+def draw_box(
+	win: curses.window,
+	y: int,
+	x: int,
+	h: int,
+	w: int,
+	title: str,
+	border_attr: int,
+	title_attr: int,
+) -> None:
+	max_y, max_x = win.getmaxyx()
+	if h < 3 or w < 6 or y + h > max_y or x + w > max_x:
+		return
+	safe_addstr(win, y, x, '┌' + '─' * (w - 2) + '┐', border_attr)
+	for row in range(y + 1, y + h - 1):
+		safe_addstr(win, row, x, '│', border_attr)
+		safe_addstr(win, row, x + w - 1, '│', border_attr)
+	safe_addstr(win, y + h - 1, x, '└' + '─' * (w - 2) + '┘', border_attr)
+	if title:
+		label = f' {title} '
+		safe_addstr(win, y, x + 2, label[: max(0, w - 4)], title_attr)
+
+
+def edit_config_modal(stdscr: curses.window, cfg: dict[str, str], colors: dict[str, int]) -> tuple[bool, str]:
+	ssid = cfg['ssid']
+	password = cfg['password']
+	active_field = 0
+	error_msg = ''
+
+	curses.curs_set(1)
+	stdscr.timeout(-1)
+
+	try:
+		while True:
+			h, w = stdscr.getmaxyx()
+			box_w = min(64, max(36, w - 6))
+			box_h = 12
+			box_y = max(1, (h - box_h) // 2)
+			box_x = max(1, (w - box_w) // 2)
+
+			stdscr.erase()
+			draw_box(stdscr, box_y, box_x, box_h, box_w, t('modal.edit_title'), colors['accent'], colors['accent_bold'])
+
+			inner_w = box_w - 4
+			safe_addstr(stdscr, box_y + 2, box_x + 2, t('modal.edit_ssid_label'), colors['muted'])
+			ssid_attr = colors['input_active'] if active_field == 0 else colors['normal']
+			safe_addstr(stdscr, box_y + 3, box_x + 2, (' ' + ssid).ljust(inner_w), ssid_attr)
+
+			safe_addstr(stdscr, box_y + 5, box_x + 2, t('modal.edit_pass_label'), colors['muted'])
+			pass_attr = colors['input_active'] if active_field == 1 else colors['normal']
+			safe_addstr(stdscr, box_y + 6, box_x + 2, (' ' + password).ljust(inner_w), pass_attr)
+
+			if error_msg:
+				safe_addstr(stdscr, box_y + 8, box_x + 2, error_msg, colors['error'])
+			else:
+				safe_addstr(stdscr, box_y + 8, box_x + 2, t('modal.edit_hint'), colors['muted'])
+
+			safe_addstr(stdscr, box_y + 9, box_x + 2, t('modal.edit_gen_hint'), colors['muted'])
+
+			if active_field == 0:
+				cur_y = box_y + 3
+				cur_x = min(box_x + 3 + len(ssid), box_x + box_w - 2)
+			else:
+				cur_y = box_y + 6
+				cur_x = min(box_x + 3 + len(password), box_x + box_w - 2)
+			try:
+				stdscr.move(cur_y, cur_x)
+			except curses.error:
+				pass
+
+			stdscr.refresh()
+			ch = stdscr.getch()
+
+			if ch == 27:
+				return False, t('modal.edit_cancelled')
+			elif ch in (9, curses.KEY_DOWN, curses.KEY_UP):
+				active_field = 1 - active_field
+				error_msg = ''
+			elif ch == 7:
+				password = generate_password()
+				error_msg = ''
+			elif ch in (10, 13, curses.KEY_ENTER):
+				err = validate_ssid(ssid.strip()) or validate_password(password)
+				if err:
+					error_msg = err
+					continue
+				cfg['ssid'] = ssid.strip()
+				cfg['password'] = password
+				save_config(cfg)
+				return True, t('modal.edit_saved', ssid=cfg['ssid'])
+			elif ch in (curses.KEY_BACKSPACE, 127, 8):
+				if active_field == 0:
+					ssid = ssid[:-1]
+				else:
+					password = password[:-1]
+				error_msg = ''
+			elif 32 <= ch <= 126:
+				char = chr(ch)
+				if active_field == 0 and len(ssid.encode('utf-8')) < 32:
+					ssid += char
+				elif active_field == 1 and len(password) < 63:
+					password += char
+				error_msg = ''
+	finally:
+		curses.curs_set(0)
+		stdscr.timeout(2000)
+
+
+def get_qr_lines() -> tuple[list[str], str]:
+	master_fd, slave_fd = pty.openpty()
+	env = os.environ.copy()
+	env['TERM'] = 'xterm-256color'
+	env['LANG'] = 'C.UTF-8'
+	proc = subprocess.Popen(
+		['nmcli', 'dev', 'wifi', 'show-password', 'ifname', AP_IFACE],
+		stdout=slave_fd,
+		stderr=slave_fd,
+		env=env,
+		close_fds=True,
+	)
+	os.close(slave_fd)
+
+	chunks: list[bytes] = []
+	deadline = time.monotonic() + 3.0
+	try:
+		while time.monotonic() < deadline:
+			ready, _, _ = select.select([master_fd], [], [], 0.2)
+			if not ready:
+				if proc.poll() is not None:
+					break
+				continue
+			try:
+				data = os.read(master_fd, 4096)
+				if not data:
+					break
+				chunks.append(data)
+			except OSError:
+				break
+	finally:
+		os.close(master_fd)
+		try:
+			proc.wait(timeout=1.0)
+		except subprocess.TimeoutExpired:
+			proc.kill()
+
+	raw = b''.join(chunks).decode('utf-8', errors='ignore')
+	clean = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', raw).replace('\r', '')
+
+	qr_lines = [
+		line.strip()
+		for line in clean.splitlines()
+		if any(ch in line for ch in ('█', '▀', '▄'))
+	]
+	if not qr_lines:
+		return [], t('err.qr_failed')
+	return qr_lines, ''
+
+
+def show_qr_modal(
+	stdscr: curses.window,
+	ssid: str,
+	qr_lines: list[str],
+	colors: dict[str, int],
+) -> None:
+	stdscr.timeout(-1)
+	try:
+		while True:
+			h, w = stdscr.getmaxyx()
+			stdscr.erase()
+
+			qr_h = len(qr_lines)
+			qr_w = max(len(line) for line in qr_lines)
+			hint = t('modal.qr_hint')
+			box_w = max(qr_w + 6, len(ssid) + 12, len(hint) + 4, 42)
+			box_h = qr_h + 6
+
+			if h < box_h + 1 or w < box_w + 2:
+				safe_addstr(stdscr, 1, 2, t('modal.qr_too_small', w=box_w + 2, h=box_h + 1), colors['error'])
+				safe_addstr(stdscr, 2, 2, t('modal.qr_too_small_hint'), colors['muted'])
+				stdscr.refresh()
+				key = stdscr.getch()
+				if key != curses.KEY_RESIZE:
+					break
+				continue
+
+			box_y = max(0, (h - box_h) // 2)
+			box_x = max(0, (w - box_w) // 2)
+			draw_box(stdscr, box_y, box_x, box_h, box_w, t('modal.qr_title'), colors['accent'], colors['accent_bold'])
+
+			ssid_label = f'{t("tui.label_ssid")}: {ssid}'
+			safe_addstr(stdscr, box_y + 1, box_x + (box_w - len(ssid_label)) // 2, ssid_label, colors['bold'])
+
+			qr_x = box_x + (box_w - qr_w) // 2
+			for idx, line in enumerate(qr_lines):
+				safe_addstr(stdscr, box_y + 3 + idx, qr_x, line, colors['qr'])
+
+			hint_x = box_x + max(2, (box_w - len(hint)) // 2)
+			safe_addstr(stdscr, box_y + box_h - 2, hint_x, hint, colors['muted'])
+
+			stdscr.refresh()
+			key = stdscr.getch()
+			if key != curses.KEY_RESIZE:
+				break
+	finally:
+		stdscr.timeout(2000)
+
+
+def run_tui(stdscr: curses.window) -> None:
+	curses.curs_set(0)
+	curses.use_default_colors()
+	curses.init_pair(1, curses.COLOR_YELLOW, -1)
+	curses.init_pair(2, curses.COLOR_RED, -1)
+	curses.init_pair(3, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+	curses.init_pair(4, curses.COLOR_WHITE, -1)
+	curses.init_pair(5, curses.COLOR_WHITE, curses.COLOR_BLACK)
+
+	colors = {
+		'normal': curses.A_NORMAL,
+		'muted': curses.A_DIM,
+		'accent': curses.color_pair(1),
+		'accent_bold': curses.color_pair(1) | curses.A_BOLD,
+		'error': curses.color_pair(2) | curses.A_BOLD,
+		'badge_on': curses.color_pair(3) | curses.A_BOLD,
+		'badge_off': curses.A_REVERSE,
+		'input_active': curses.A_REVERSE,
+		'bold': curses.color_pair(4) | curses.A_BOLD,
+		'qr': curses.color_pair(5),
+	}
+
+	cfg = load_config()
+	show_password = False
+	status_msg = t('tui.ready')
+	status_is_error = False
+
+	stdscr.timeout(2000)
+
+	while True:
+		sta = get_sta_info()
+		ap = get_ap_info()
+		h, w = stdscr.getmaxyx()
+		stdscr.erase()
+
+		if h < 18 or w < 54:
+			safe_addstr(stdscr, 1, 2, t('tui.too_small'), colors['error'])
+			safe_addstr(stdscr, 2, 2, t('tui.too_small_hint'), colors['muted'])
+			stdscr.refresh()
+			key = stdscr.getch()
+			if key in (ord('q'), ord('Q')):
+				break
+			continue
+
+		title = t('tui.title')
+		safe_addstr(stdscr, 1, 2, title, colors['accent_bold'])
+		safe_addstr(stdscr, 1, 2 + len(title) + 2, f'|  {t("tui.subtitle")}', colors['muted'])
+
+		badge = t('tui.badge_on') if ap.active else t('tui.badge_off')
+		badge_attr = colors['badge_on'] if ap.active else colors['badge_off']
+		safe_addstr(stdscr, 1, max(2, w - len(badge) - 2), badge, badge_attr)
+
+		lbl_w = max(
+			len(t('tui.label_iface')),
+			len(t('tui.label_status')),
+			len(t('tui.label_channel')),
+			len(t('tui.label_support')),
+			len(t('tui.label_ssid')),
+			len(t('tui.label_password')),
+			len(t('tui.label_gateway')),
+		)
+
+		sta_box_y = 3
+		sta_box_h = 6
+		draw_box(stdscr, sta_box_y, 2, sta_box_h, w - 4, t('tui.panel_sta'), colors['muted'], colors['bold'])
+
+		sta_status = t('tui.sta_connected') if sta.connected else t('tui.sta_disconnected')
+		band_text = '5 GHz' if sta.band == 'a' else ('2.4 GHz' if sta.band == 'bg' else '-')
+		ch_text = f'{band_text}, Ch {sta.channel} ({sta.freq_mhz} MHz)' if sta.channel else '-'
+		support_text = (
+			t('tui.support_yes') if sta.ap_sta_supported is True
+			else (t('tui.support_no') if sta.ap_sta_supported is False else t('tui.support_unknown'))
+		)
+
+		safe_addstr(stdscr, sta_box_y + 1, 4, f'{t("tui.label_iface"):<{lbl_w}} : {sta.iface or "-"} ({sta.phy})', colors['normal'])
+		safe_addstr(stdscr, sta_box_y + 2, 4, f'{t("tui.label_status"):<{lbl_w}} : {sta_status}   |   {t("tui.label_ssid")}: {sta.ssid or "-"}', colors['normal'])
+		safe_addstr(stdscr, sta_box_y + 3, 4, f'{t("tui.label_channel"):<{lbl_w}} : {ch_text}', colors['normal'])
+		safe_addstr(
+			stdscr,
+			sta_box_y + 4,
+			4,
+			f'{t("tui.label_support"):<{lbl_w}} : {support_text}',
+			colors['accent'] if sta.ap_sta_supported else colors['error'],
+		)
+
+		ap_box_y = sta_box_y + sta_box_h + 1
+		ap_box_h = 7
+		draw_box(
+			stdscr,
+			ap_box_y,
+			2,
+			ap_box_h,
+			w - 4,
+			t('tui.panel_ap', iface=AP_IFACE),
+			colors['accent'] if ap.active else colors['muted'],
+			colors['accent_bold'] if ap.active else colors['bold'],
+		)
+
+		disp_ssid = ap.ssid if (ap.active and ap.ssid) else cfg['ssid']
+		disp_pass = cfg['password'] if show_password else '•' * len(cfg['password'])
+		target_band = '5 GHz' if (sta.connected and sta.band == 'a') else '2.4 GHz'
+		target_ch = sta.channel if (sta.connected and sta.channel) else FALLBACK_CHANNEL
+		ap_ch_info = (
+			f'Ch {ap.channel} ({ap.freq_mhz} MHz)' if (ap.active and ap.channel)
+			else t('tui.channel_auto', band=target_band, channel=target_ch)
+		)
+
+		safe_addstr(
+			stdscr,
+			ap_box_y + 1,
+			4,
+			f'{t("tui.label_status"):<{lbl_w}} : {t("tui.ap_active") if ap.active else t("tui.ap_inactive")}',
+			colors['accent_bold'] if ap.active else colors['muted'],
+		)
+		safe_addstr(stdscr, ap_box_y + 2, 4, f'{t("tui.label_ssid"):<{lbl_w}} : {disp_ssid}', colors['normal'])
+		safe_addstr(stdscr, ap_box_y + 3, 4, f'{t("tui.label_password"):<{lbl_w}} : {disp_pass}', colors['normal'])
+		safe_addstr(stdscr, ap_box_y + 4, 4, f'{t("tui.label_channel"):<{lbl_w}} : {ap_ch_info}', colors['normal'])
+		safe_addstr(
+			stdscr,
+			ap_box_y + 5,
+			4,
+			f'{t("tui.label_gateway"):<{lbl_w}} : {ap.ip or "-"}   |   {t("tui.label_devices")}: {len(ap.clients)}',
+			colors['normal'],
+		)
+
+		cl_box_y = ap_box_y + ap_box_h + 1
+		footer_h = 3
+		cl_box_h = max(4, h - cl_box_y - footer_h)
+		if cl_box_y + cl_box_h <= h - footer_h:
+			draw_box(stdscr, cl_box_y, 2, cl_box_h, w - 4, t('tui.panel_clients'), colors['muted'], colors['bold'])
+			if not ap.active:
+				safe_addstr(stdscr, cl_box_y + 1, 4, t('tui.clients_inactive'), colors['muted'])
+			elif not ap.clients:
+				safe_addstr(stdscr, cl_box_y + 1, 4, t('tui.clients_empty'), colors['muted'])
+			else:
+				header = f'{t("tui.col_mac"):19} {t("tui.col_ip"):16} {t("tui.col_host"):16} {t("tui.col_signal"):11} {t("tui.col_traffic")}'
+				safe_addstr(stdscr, cl_box_y + 1, 4, header, colors['muted'])
+				max_rows = cl_box_h - 3
+				for idx, client in enumerate(ap.clients[:max_rows]):
+					traffic = f'{fmt_bytes(client.rx_bytes)}/{fmt_bytes(client.tx_bytes)}'
+					line = f'{client.mac:19} {client.ip:16} {client.hostname[:15]:16} {client.signal[:10]:11} {traffic}'
+					safe_addstr(stdscr, cl_box_y + 2 + idx, 4, line, colors['normal'])
+
+		status_y = h - 3
+		safe_addstr(stdscr, status_y, 2, f'{t("tui.info_prefix")}: {status_msg}', colors['error'] if status_is_error else colors['accent'])
+
+		action_label = t('tui.key_stop') if ap.active else t('tui.key_start')
+		pass_label = t('tui.key_hide_pass') if show_password else t('tui.key_show_pass')
+		keys_line = (
+			f'[Enter/s] {action_label}  '
+			f'[c] {t("tui.key_qr")}  '
+			f'[e] {t("tui.key_edit")}  '
+			f'[p] {pass_label}  '
+			f'[r] {t("tui.key_refresh")}  '
+			f'[q] {t("tui.key_quit")}'
+		)
+		safe_addstr(stdscr, h - 1, 2, keys_line, colors['muted'])
+
+		stdscr.refresh()
+		key = stdscr.getch()
+
+		if key == -1:
+			continue
+		elif key in (ord('q'), ord('Q')):
+			break
+		elif key in (ord('r'), ord('R')):
+			status_msg = t('tui.refreshed')
+			status_is_error = False
+		elif key in (ord('p'), ord('P')):
+			show_password = not show_password
+		elif key in (ord('c'), ord('C')):
+			if not ap.active:
+				status_msg = t('err.qr_inactive_tui')
+				status_is_error = True
+			else:
+				qr_lines, err = get_qr_lines()
+				if err:
+					status_msg = err
+					status_is_error = True
+				else:
+					show_qr_modal(stdscr, ap.ssid or cfg['ssid'], qr_lines, colors)
+					status_msg = t('tui.qr_closed')
+					status_is_error = False
+		elif key in (ord('e'), ord('E')):
+			changed, msg = edit_config_modal(stdscr, cfg, colors)
+			status_msg = msg
+			status_is_error = False
+			if changed and ap.active:
+				status_msg += ' ' + t('tui.restart_hint')
+		elif key in (ord('s'), ord('S'), 10, 13, curses.KEY_ENTER):
+			if ap.active:
+				safe_addstr(stdscr, status_y, 2, f'{t("tui.info_prefix")}: {t("tui.stopping")}'.ljust(w - 4), colors['accent'])
+				stdscr.refresh()
+				ok, msg = stop_hotspot(suspend_curses=True)
+			else:
+				safe_addstr(stdscr, status_y, 2, f'{t("tui.info_prefix")}: {t("tui.starting")}'.ljust(w - 4), colors['accent'])
+				stdscr.refresh()
+				ok, msg = start_hotspot(cfg, suspend_curses=True)
+			status_msg = msg
+			status_is_error = not ok
+
+
+def print_status_cli() -> int:
+	sta = get_sta_info()
+	ap = get_ap_info()
+	cfg = load_config()
+	band = '5 GHz' if sta.band == 'a' else ('2.4 GHz' if sta.band == 'bg' else '-')
+	print(
+		t(
+			'cli.status_sta',
+			iface=sta.iface or '-',
+			state=t('tui.sta_connected') if sta.connected else t('tui.sta_disconnected'),
+			ssid=sta.ssid or '-',
+			band=band,
+			channel=sta.channel or '-',
+		)
+	)
+	print(
+		t(
+			'cli.status_ap',
+			iface=AP_IFACE,
+			state=t('tui.ap_active') if ap.active else t('tui.ap_inactive'),
+			ssid=ap.ssid or cfg['ssid'],
+			ip=ap.ip or '-',
+		)
+	)
+	if ap.active:
+		print(t('cli.status_clients', count=len(ap.clients)))
+		for c in ap.clients:
+			print(f'  - {c.mac}  ip={c.ip}  host={c.hostname}  signal={c.signal}')
+	return 0
+
+
+def check_dependencies() -> list[str]:
+	return [tool for tool in ('iw', 'nmcli', 'ip') if not shutil.which(tool)]
+
+
+def pre_parse_lang(argv: list[str]) -> str | None:
+	subcommands = {'start', 'stop', 'status', 'qr', 'config', 'languages', '_priv-start', '_priv-stop'}
+	for idx, arg in enumerate(argv):
+		if arg in subcommands:
+			break
+		if arg == '--lang' and idx + 1 < len(argv):
+			return argv[idx + 1]
+		if arg.startswith('--lang='):
+			return arg.split('=', 1)[1]
+	return None
+
+
+def main() -> int:
+	requested_lang = pre_parse_lang(sys.argv[1:])
+	ok_lang, err_lang = set_language(requested_lang)
+	if not ok_lang:
+		print(f'Error: {err_lang}', file=sys.stderr)
+		return 1
+
+	missing = check_dependencies()
+	if missing:
+		print(f'Error: {t("err.missing_deps", tools=", ".join(missing))}', file=sys.stderr)
+		return 1
+
+	parser = argparse.ArgumentParser(
+		prog='wifi-hotspot',
+		description=t('cli.description'),
+	)
+	parser.add_argument('--lang', help=t('cli.opt_lang'))
+	sub = parser.add_subparsers(
+		dest='command',
+		metavar='{start,stop,status,qr,languages,config}',
+	)
+	sub.add_parser('start', help=t('cli.cmd_start'))
+	sub.add_parser('stop', help=t('cli.cmd_stop'))
+	sub.add_parser('status', help=t('cli.cmd_status'))
+	sub.add_parser('qr', help=t('cli.cmd_qr'))
+	sub.add_parser('languages', help=t('cli.cmd_languages'))
+
+	cfg_parser = sub.add_parser('config', help=t('cli.cmd_config'))
+	cfg_parser.add_argument('--ssid', help=t('cli.opt_ssid'))
+	cfg_parser.add_argument('--password', help=t('cli.opt_password'))
+	cfg_parser.add_argument('--lang', dest='cfg_lang', help=t('cli.opt_cfg_lang'))
+
+	priv_start_parser = sub.add_parser('_priv-start')
+	priv_start_parser.add_argument('sta_iface')
+	priv_start_parser.add_argument('ap_mac')
+	sub.add_parser('_priv-stop')
+
+	args = parser.parse_args()
+
+	if args.command == '_priv-start':
+		return priv_start(args.sta_iface, args.ap_mac)
+
+	if args.command == '_priv-stop':
+		return priv_stop()
+
+	if args.command == 'status':
+		return print_status_cli()
+
+	if args.command == 'languages':
+		locales = discover_locales()
+		print(t('cli.languages_header', active=_ACTIVE_LANG))
+		for code in sorted(locales.keys()):
+			name, path = locales[code]
+			marker = '*' if code == _ACTIVE_LANG else ' '
+			src = str(path) if path else 'built-in'
+			print(f'  {marker} {code:<8} {name} ({src})')
+		return 0
+
+	if args.command == 'qr':
+		ap = get_ap_info()
+		if not ap.active:
+			print(t('err.qr_inactive_cli'), file=sys.stderr)
+			return 1
+		qr_lines, err = get_qr_lines()
+		if err:
+			print(f'Error: {err}', file=sys.stderr)
+			return 1
+		print(f'{t("tui.label_ssid")}: {ap.ssid or load_config()["ssid"]}\n')
+		for line in qr_lines:
+			print(f'  {line}')
+		return 0
+
+	if args.command == 'config':
+		cfg = load_config()
+		if args.ssid is not None:
+			err = validate_ssid(args.ssid.strip())
+			if err:
+				print(f'Error: {err}', file=sys.stderr)
+				return 1
+			cfg['ssid'] = args.ssid.strip()
+		if args.password is not None:
+			err = validate_password(args.password)
+			if err:
+				print(f'Error: {err}', file=sys.stderr)
+				return 1
+			cfg['password'] = args.password
+		if args.cfg_lang is not None:
+			ok, err = set_language(args.cfg_lang)
+			if not ok:
+				print(f'Error: {err}', file=sys.stderr)
+				return 1
+			cfg['lang'] = _ACTIVE_LANG
+		save_config(cfg)
+		print(t('cli.config_saved', path=CONFIG_FILE, ssid=cfg['ssid'], lang=cfg.get('lang', DEFAULT_LANG)))
+		return 0
+
+	if args.command == 'start':
+		cfg = load_config()
+		ok, msg = start_hotspot(cfg, suspend_curses=False)
+		print(msg, file=sys.stdout if ok else sys.stderr)
+		return 0 if ok else 1
+
+	if args.command == 'stop':
+		ok, msg = stop_hotspot(suspend_curses=False)
+		print(msg, file=sys.stdout if ok else sys.stderr)
+		return 0 if ok else 1
+
+	if not sys.stdin.isatty() or not sys.stdout.isatty():
+		print(f'Error: {t("err.tty_required")}', file=sys.stderr)
+		return 1
+
+	curses.wrapper(run_tui)
+	return 0
+
+
+if __name__ == '__main__':
+	raise SystemExit(main())
